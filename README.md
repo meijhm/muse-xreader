@@ -1,5 +1,8 @@
 # muse-xreader — 免登录只读 X 工具箱（给 AI Agent 用）
 
+个人学习项目，按现状提供，不承诺维护。A personal learning project,
+provided as-is, with no maintenance commitment.
+
 **English summary:** muse-xreader gives an AI agent free, read-only access to
 X (Twitter) with no API key and no account cookies — it never logs in and
 never posts. Read posts and comments, pull an account's clean originals-only
@@ -11,6 +14,15 @@ supports a unified `--json` envelope, labels the channel actually used, and
 wraps post bodies as untrusted content. Security-first: strict input parsing,
 fixed outbound host allowlist (SSRF guard), sensitive query parameters
 stripped from output links, XML DOCTYPE rejection, response size caps.
+Boundaries, stated plainly: read-only, never logs in; no anti-bot /
+CAPTCHA / DRM / paywall bypass, no TLS-fingerprint spoofing, no proxy
+rotation, no reuse of third-party cookies — and this disclaimer does not
+remove your duty to follow X's terms. The guest timeline relies on X's
+undocumented internal GraphQL endpoints, which may change or vanish at
+any time; on failure the tool reports or degrades with the actual channel
+labeled, never silently passing off fallback data. Code is MIT-licensed;
+"learning and research" describes the project's positioning, not an extra
+restriction on MIT rights.
 
 让你的 AI Agent 免费读 X：不用 X API 密钥、不用账号 cookie、永不登录、
 永不发帖。每条能力背后是多通道回退链，哪条通道死了自动落下一条，并在
@@ -72,7 +84,9 @@ internal`，文本模式打印 `error [code]: message`。`--compact`（子命令
 | hot | newsnow 公开接口（微博/知乎/B站/抖音/头条/百度） |
 | media | FxEmbed 媒体列表 / 时间线媒体；下载限 twimg 域名、单文件 50MB 封顶、跳过已存在、不跟随符号链接 |
 
-访客 GraphQL 细节：公开 web bearer 常量（x.com 网页包内嵌、每个未登录
+访客 GraphQL 细节：**这条通道依赖 X 未公开的内部端点**（未登录网页
+自己在用的 GraphQL 接口），X 可能随时变更或关闭它；失效时工具如实
+报错或降级到 FxEmbed 并标注实际通道，不静默冒充。公开 web bearer 常量（x.com 网页包内嵌、每个未登录
 访客都在用，不是秘密）换 guest token（缓存 1 小时，401/403/429 自动续
 一次；约 50 请求/15 分钟/token）；GraphQL queryId 每日从公开文档解析并
 缓存 24 小时，带硬编码兜底，解析器挂了也不砖。timeline 带 cursor 分页
@@ -154,10 +168,13 @@ python3 -m unittest discover -s tests   # 离线测试，无网络
 
 ## 免责声明
 
-本项目仅供学习与研究使用。它只读取公开内容，不登录、不发帖、不绕过
-任何付费墙或访问控制；使用者应遵守 X（Twitter）的服务条款与各通道
+本项目仅供学习与研究使用。它只读取公开内容，只读、不登录、不发帖。
+**红线（明文）**：本工具不做、也不得被用于反机器人/验证码/DRM/付费墙
+绕过、TLS 指纹伪造、代理轮换、复用第三方 cookie——代码里没有这些
+能力，请勿改造添加。使用者应遵守 X（Twitter）的服务条款与各通道
 （FxEmbed、Nitter 实例、Tavily、You.com、Exa、DuckDuckGo、trends24、
-newsnow 等）的使用条款与速率限制，合理控制请求频率。公开通道随时可能
+newsnow 等）的使用条款与速率限制，合理控制请求频率。**本免责声明
+不解除使用者遵守目标站条款的责任。**公开通道随时可能
 变更或关停，本项目不保证可用性。本项目与 X Corp.、FxEmbed、RSSHub、
 muse-xkit 作者均无隶属关系。使用者对自己的使用行为负全部责任；软件按
 「现状」提供，不附带任何明示或默示担保（见 LICENSE）。
@@ -171,4 +188,5 @@ muse-xkit 作者均无隶属关系。使用者对自己的使用行为负全部�
 
 ## License
 
-MIT © meijhm and contributors
+代码以 MIT 授权（© meijhm and contributors），项目定位为学习研究；
+「学习研究」是定位说明，不构成对 MIT 授权权利的额外限制。

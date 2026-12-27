@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_BODY = 8 * 1024 * 1024          # hard cap on any single HTTP response
