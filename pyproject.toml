@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-xreader"
+version = "1.0.0"
+description = "Free, login-free, read-only X (Twitter) toolkit for AI agents. Python stdlib only."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["twitter", "x", "ai-agent", "muse", "skill", "scraper"]
+
+[project.scripts]
+xreader = "xreader:main"
+
+[tool.setuptools]
+package-dir = { "" = "scripts" }
+py-modules = ["xreader"]

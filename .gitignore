@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.xreader_state.json
+dist/
+*.egg-info/
