@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_BODY = 8 * 1024 * 1024          # hard cap on any single HTTP response
@@ -171,8 +171,29 @@ def _host_allowed(host):
 # Small helpers
 # --------------------------------------------------------------------------
 
+ERROR_CODES = ("invalid_input", "channel_down", "rate_limited",
+               "not_found", "upstream_error", "internal")
+
 class XReaderError(Exception):
-    """User-facing failure with a plain-language message."""
+    """User-facing failure: plain-language message + structured code.
+
+    Codes: invalid_input (bad user input), channel_down (a channel is
+    unreachable/refused), rate_limited (upstream 429), not_found,
+    upstream_error (upstream answered badly), internal (our bug).
+    """
+
+    def __init__(self, message, code="upstream_error"):
+        super().__init__(message)
+        self.code = code if code in ERROR_CODES else "internal"
+
+def _http_error_code(status):
+    if status == 429:
+        return "rate_limited"
+    if status == 404:
+        return "not_found"
+    if status in (401, 403):
+        return "channel_down"
+    return "upstream_error"
 
 def _clean(text):
     """Strip control characters (except newline/tab) from third-party text."""
@@ -229,7 +250,8 @@ def parse_ref(value):
     if re.fullmatch(r"\d{5,25}", v):
         return None, v
     raise XReaderError(
-        f"not an x.com status URL or numeric post id: {value!r}")
+        f"not an x.com status URL or numeric post id: {value!r}",
+        code="invalid_input")
 
 def parse_handle(value):
     v = (value or "").strip().lstrip("@")
@@ -238,7 +260,8 @@ def parse_handle(value):
     if m:
         v = m.group(1)
     if not _HANDLE_RE.match(v):
-        raise XReaderError(f"not a valid X handle: {value!r}")
+        raise XReaderError(f"not a valid X handle: {value!r}",
+                           code="invalid_input")
     return v
 
 def _fmt_count(n):
@@ -296,38 +319,62 @@ def _state_update(key, value):
 # --------------------------------------------------------------------------
 
 def _check_url(url):
+    """SSRF guard for every outbound URL (initial and post-redirect):
+    https only, allowlisted host, port 443 or absent."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https":
-        raise XReaderError(f"refusing non-https URL: {url}")
+        raise XReaderError(f"refusing non-https URL: {url}",
+                           code="channel_down")
     if not _host_allowed(parts.hostname):
-        raise XReaderError(f"refusing non-allowlisted host: {parts.hostname}")
+        raise XReaderError(f"refusing non-allowlisted host: {parts.hostname}",
+                           code="channel_down")
+    try:
+        port = parts.port
+    except ValueError:
+        raise XReaderError(f"refusing URL with invalid port: {url}",
+                           code="channel_down")
+    if port not in (None, 443):
+        raise XReaderError(f"refusing non-443 port: {port}",
+                           code="channel_down")
     return parts
 
-def _fetch_urllib(url, method, headers, body, timeout):
+def _fetch_urllib(url, method, headers, body, timeout, max_body=MAX_BODY):
     req = urllib.request.Request(url, data=body, method=method,
                                  headers=headers)
     # Default opener honours http_proxy/https_proxy env vars. Never strip
     # them: on proxied networks direct egress simply does not exist.
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        final_host = urllib.parse.urlsplit(resp.geturl()).hostname
-        if not _host_allowed(final_host):
-            raise XReaderError(f"redirect to non-allowlisted host: {final_host}")
-        data = resp.read(MAX_BODY + 1)
-        if len(data) > MAX_BODY:
+        # Redirects must land on https + allowlisted host + port 443;
+        # an https->http downgrade or off-allowlist hop is refused.
+        _check_url(resp.geturl())
+        data = resp.read(max_body + 1)
+        if len(data) > max_body:
             raise XReaderError("response exceeds size cap")
         return resp.status, data
 
-def _fetch_curl(url, method, headers, body, timeout):
+def _validate_headers(headers):
+    """Reject CR/LF/NUL in header names/values: they would inject extra
+    lines into the curl stdin config (or the HTTP request itself)."""
+    for k, v in headers.items():
+        for part in (k, v):
+            if any(c in str(part) for c in "\r\n\x00"):
+                raise XReaderError(
+                    "refusing header containing CR/LF/NUL",
+                    code="invalid_input")
+
+def _fetch_curl(url, method, headers, body, timeout, max_body=MAX_BODY):
     """curl fallback with a fixed argv. Headers (which may carry API keys)
     go through a stdin config file, never argv, so they don't show up in
     process listings. Proxy env vars are inherited untouched."""
     curl = shutil.which("curl")
     if not curl:
-        raise XReaderError("curl not available")
-    argv = [curl, "-sS", "-L", "--proto", "=https", "--proto-redir", "=https",
-            "--globoff", "--max-filesize", str(MAX_BODY),
+        raise XReaderError("curl not available", code="channel_down")
+    _validate_headers(headers)
+    argv = [curl, "-sS", "-L", "--max-redirs", "5",
+            "--proto", "=https", "--proto-redir", "=https",
+            "--globoff", "--max-filesize", str(max_body),
             "-m", str(max(1, int(timeout))), "-K", "-",
-            "-w", "\n%{http_code}"]
+            "-w", "\n%{http_code} %{url_effective}"]
     if method != "GET":
         argv += ["-X", method]
     if body is not None:
@@ -354,15 +401,25 @@ def _fetch_curl(url, method, headers, body, timeout):
             except OSError:
                 pass
     out = proc.stdout
-    payload, _, code = out.rpartition(b"\n")
-    if not code.strip().isdigit():
+    payload, _, trailer = out.rpartition(b"\n")
+    code_s, _, effective = trailer.decode("utf-8", "replace").partition(" ")
+    if not code_s.strip().isdigit():
         raise XReaderError(
             "curl transport failed: "
-            + _clean(proc.stderr.decode("utf-8", "replace"))[:200])
-    return int(code), payload
+            + _clean(proc.stderr.decode("utf-8", "replace"))[:200],
+            code="channel_down")
+    # curl followed redirects for us; the final URL must pass the same
+    # SSRF guard as the initial one (host allowlist, https, port 443).
+    if effective.strip():
+        _check_url(effective.strip())
+    # --max-filesize is unreliable for chunked responses; enforce the
+    # cap on what we actually received.
+    if len(payload) > max_body:
+        raise XReaderError("response exceeds size cap")
+    return int(code_s), payload
 
 def fetch(url, method="GET", headers=None, body=None, timeout=None,
-          expect_json=False):
+          expect_json=False, max_body=MAX_BODY):
     """Fetch an allowlisted https URL. Returns (status, bytes).
 
     Tries urllib (with one retry on transient disconnects), then curl if
@@ -374,13 +431,16 @@ def fetch(url, method="GET", headers=None, body=None, timeout=None,
     hdrs = {"User-Agent": UA, "Accept": "*/*"}
     if headers:
         hdrs.update(headers)
+    _validate_headers(hdrs)
     last_err = None
     for attempt in range(2):
         try:
-            return _fetch_urllib(url, method, hdrs, body, timeout)
+            return _fetch_urllib(url, method, hdrs, body, timeout, max_body)
+        except XReaderError:
+            raise  # guard refusal / size cap: never retry, never fall back
         except urllib.error.HTTPError as e:
             try:
-                return e.code, e.read(MAX_BODY + 1)[:MAX_BODY]
+                return e.code, e.read(max_body + 1)[:max_body]
             except Exception:
                 return e.code, b""
         except Exception as e:  # disconnects, timeouts, TLS, proxy errors
@@ -389,11 +449,14 @@ def fetch(url, method="GET", headers=None, body=None, timeout=None,
                 time.sleep(0.4)
     if shutil.which("curl") and not _env_off("CURL_FALLBACK"):
         try:
-            return _fetch_curl(url, method, hdrs, body, timeout)
+            return _fetch_curl(url, method, hdrs, body, timeout, max_body)
+        except XReaderError:
+            raise
         except Exception as e:
             last_err = e
     raise XReaderError(f"fetch failed for {urllib.parse.urlsplit(url).hostname}: "
-                       f"{type(last_err).__name__}: {last_err}")
+                       f"{type(last_err).__name__}: {last_err}",
+                       code="channel_down")
 
 def fetch_json(url, **kw):
     status, raw = fetch(url, **kw)
@@ -417,7 +480,8 @@ def _guest_token(renew=False):
         headers={"Authorization": GUEST_BEARER}, body=b"", timeout=15)
     token = (data or {}).get("guest_token")
     if status != 200 or not token:
-        raise XReaderError(f"guest token activation failed (HTTP {status})")
+        raise XReaderError(f"guest token activation failed (HTTP {status})",
+                           code=_http_error_code(status))
     _state_update("guest_token", {"token": token, "ts": time.time()})
     return token
 
@@ -478,7 +542,8 @@ def _gql(operation, variables, features, field_toggles=None):
             continue
         if status != 200 or not isinstance(data, dict):
             raise XReaderError(
-                f"guest GraphQL {operation} failed (HTTP {status})")
+                f"guest GraphQL {operation} failed (HTTP {status})",
+                code=_http_error_code(status))
         return data
     raise XReaderError(f"guest GraphQL {operation} failed after renewal")
 
@@ -489,7 +554,8 @@ def guest_user_id(handle):
     result = ((data.get("data") or {}).get("user") or {}).get("result") or {}
     rest_id = result.get("rest_id")
     if not rest_id:
-        raise XReaderError(f"guest GraphQL: no such user @{handle}")
+        raise XReaderError(f"guest GraphQL: no such user @{handle}",
+                           code="not_found")
     return rest_id, result
 
 def parse_timeline(data, include_replies=False):
@@ -569,16 +635,64 @@ def parse_timeline(data, include_replies=False):
             })
     return posts
 
+def extract_bottom_cursor(data):
+    """Bottom pagination cursor from a timeline response, or None."""
+    try:
+        instructions = (data["data"]["user"]["result"]["timeline"]
+                        ["timeline"]["instructions"])
+    except (KeyError, TypeError):
+        return None
+    for ins in instructions or []:
+        for entry in (ins or {}).get("entries") or []:
+            content = (entry or {}).get("content") or {}
+            if content.get("cursorType") == "Bottom" and content.get("value"):
+                return content["value"]
+            if str((entry or {}).get("entryId", "")).startswith(
+                    "cursor-bottom"):
+                value = content.get("value") or (
+                    (content.get("itemContent") or {}).get("value"))
+                if value:
+                    return value
+    return None
+
 def guest_timeline(handle, count, include_replies=False):
+    """Originals timeline with cursor pagination (max 10 pages).
+
+    Returns (posts, partial_note). A page error after some posts were
+    collected keeps them and reports partial instead of failing.
+    """
     user_id, _ = guest_user_id(handle)
-    data = _gql("UserOriginalsTimeline", {
-        "userId": user_id,
-        "count": max(5, min(count, 40)),
-        "includePromotedContent": False,
-        "withQuickPromoteEligibilityTweetFields": True,
-        "withVoice": True,
-    }, GQL_FEATURES_FEED, GQL_FIELD_TOGGLES)
-    return parse_timeline(data, include_replies=include_replies)
+    posts, seen, cursor, note = [], set(), None, ""
+    for page in range(10):
+        variables = {
+            "userId": user_id,
+            "count": max(5, min(count, 40)),
+            "includePromotedContent": False,
+            "withQuickPromoteEligibilityTweetFields": True,
+            "withVoice": True,
+        }
+        if cursor:
+            variables["cursor"] = cursor
+        try:
+            data = _gql("UserOriginalsTimeline", variables,
+                        GQL_FEATURES_FEED, GQL_FIELD_TOGGLES)
+        except Exception as e:
+            if not posts:
+                raise
+            note = f"partial: page {page + 1} failed ({e})"
+            break
+        fresh = [p for p in parse_timeline(data, include_replies)
+                 if p["id"] not in seen]
+        for p in fresh:
+            seen.add(p["id"])
+        posts.extend(fresh)
+        if len(posts) >= count:
+            break
+        cursor = extract_bottom_cursor(data)
+        if not cursor or not fresh:
+            break
+        time.sleep(0.3)
+    return posts[:count], note
 
 # --------------------------------------------------------------------------
 # Channel: FxEmbed (api.fxtwitter.com)
@@ -586,10 +700,12 @@ def guest_timeline(handle, count, include_replies=False):
 
 def _fx_get(path, timeout=20):
     if not FXEMBED_BASE.startswith("https://"):
-        raise XReaderError("XREADER_FXEMBED_BASE must be https")
+        raise XReaderError("XREADER_FXEMBED_BASE must be https",
+                           code="invalid_input")
     status, data = fetch_json(FXEMBED_BASE + path, timeout=timeout)
     if status != 200 or not isinstance(data, dict):
-        raise XReaderError(f"FxEmbed {path} failed (HTTP {status})")
+        raise XReaderError(f"FxEmbed {path} failed (HTTP {status})",
+                           code=_http_error_code(status))
     return data
 
 def normalize_fx_status(s):
@@ -678,6 +794,33 @@ def render_post(p, leg=None):
     for link in p.get("links") or []:
         lines.append(f"[link] {link}")
     return lines
+
+def render_post_compact(p, leg=None):
+    """One line per post: handle id date likes text(140) url."""
+    text = re.sub(r"\s+", " ", p.get("text") or "").strip()[:140]
+    parts = [f"@{p.get('author', '?')}", str(p.get("id", "")),
+             (p.get("created_at") or "")[:16],
+             f"likes={_fmt_count(p.get('likes'))}", text, p.get("url", "")]
+    line = " ".join(x for x in parts if x)
+    return line + (f" via {leg}" if leg else "")
+
+def render_posts(posts, args, leg=None):
+    if getattr(args, "compact", False):
+        return [render_post_compact(p, leg=leg or p.get("leg"))
+                for p in posts]
+    lines = []
+    for p in posts:
+        lines += render_post(p, leg=leg)
+    return lines
+
+def _strip_empty(obj):
+    """Recursively drop None/''/[]/{} values (compact JSON mode)."""
+    if isinstance(obj, dict):
+        return {k: _strip_empty(v) for k, v in obj.items()
+                if v not in (None, "", [], {})}
+    if isinstance(obj, list):
+        return [_strip_empty(v) for v in obj]
+    return obj
 
 def dedupe_posts(posts):
     seen, out = set(), []
@@ -985,7 +1128,8 @@ def fetch_trends(region):
         errors.append(f"getdaytrends HTTP {status}/empty")
     except Exception as e:
         errors.append(f"getdaytrends {e}")
-    raise XReaderError("trends unavailable: " + "; ".join(errors))
+    raise XReaderError("trends unavailable: " + "; ".join(errors),
+                       code="channel_down")
 
 def trends_with_delta(region, items):
     """Annotate ▲/▼/NEW against the previous snapshot in the state file."""
@@ -1011,11 +1155,12 @@ def fetch_hot(source):
     if not sid:
         raise XReaderError(
             f"unknown hot source {source!r}; choose from "
-            + ", ".join(HOT_SOURCES))
+            + ", ".join(HOT_SOURCES), code="invalid_input")
     status, data = fetch_json(
         f"https://newsnow.busiyi.world/api/s?id={sid}&latest", timeout=20)
     if status != 200 or not isinstance(data, dict) or not data.get("items"):
-        raise XReaderError(f"newsnow {sid} unavailable (HTTP {status})")
+        raise XReaderError(f"newsnow {sid} unavailable (HTTP {status})",
+                           code=_http_error_code(status))
     items = [{"title": _clean(it.get("title") or ""),
               "url": strip_sensitive_params(it.get("url") or "")}
              for it in data["items"] if isinstance(it, dict)]
@@ -1041,7 +1186,7 @@ def download_media(media, directory):
             skipped += 1
             continue
         try:
-            status, raw = fetch(url, timeout=60)
+            status, raw = fetch(url, timeout=60, max_body=MEDIA_MAX)
             if status != 200 or len(raw) > MEDIA_MAX:
                 failed += 1
                 continue
@@ -1105,7 +1250,7 @@ def cmd_status(args):
 def cmd_read(args):
     handle, sid = parse_ref(args.ref)
     channel, post = fx_read(handle, sid)
-    return channel, {"post": post}, render_post(post)
+    return channel, {"post": post}, render_posts([post], args)
 
 def cmd_comments(args):
     _, sid = parse_ref(args.ref)
@@ -1114,7 +1259,7 @@ def cmd_comments(args):
                if isinstance(r, dict)][:args.count]
     lines = []
     for p in replies:
-        lines += render_post(p) + [""]
+        lines += render_posts([p], args) + [""]
     if not replies:
         lines = ["(no replies returned by FxEmbed conversation)"]
     return "fxembed-v2-conversation", {"replies": replies}, lines
@@ -1126,7 +1271,7 @@ def cmd_thread(args):
               if isinstance(t, dict)]
     lines = []
     for p in thread:
-        lines += render_post(p) + [""]
+        lines += render_posts([p], args) + [""]
     if len(thread) <= 1:
         lines.append("(single post or thread unavailable upstream)")
     return "fxembed-v2-conversation", {"thread": thread}, lines
@@ -1136,25 +1281,47 @@ def cmd_timeline(args):
     errors = []
     if not _env_off("GUEST"):
         try:
-            posts = guest_timeline(handle, args.count, args.include_replies)
+            posts, note = guest_timeline(handle, args.count,
+                                         args.include_replies)
             if posts:
                 posts = dedupe_posts(posts)[:args.count]
-                lines = [f"@{handle}: {len(posts)} original post(s) "
-                         f"(guest GraphQL, replies "
-                         f"{'included' if args.include_replies else 'filtered'})"]
+                channel = "guest-graphql"
+                # Guest timeline upstream-caps at ~5 originals and
+                # terminates without a cursor; when more were asked
+                # for, top up from FxEmbed (labelled, may mix reposts).
+                if len(posts) < args.count:
+                    try:
+                        extra = [p for p in fx_timeline(handle, args.count)
+                                 if p["id"] not in {q["id"] for q in posts}]
+                        if extra:
+                            posts = (posts + extra)[:args.count]
+                            channel = "guest-graphql+fxembed-topup"
+                            note = (note + "; " if note else "") + \
+                                "guest capped, topped up via FxEmbed " \
+                                "(top-up may mix reposts/related)"
+                    except Exception:
+                        pass
+                lines = [f"@{handle}: {len(posts)} post(s) "
+                         f"(guest GraphQL originals first, replies "
+                         f"{'included' if args.include_replies else 'filtered'}"
+                         + (f"; {note}" if note else "") + ")"]
                 for p in posts:
-                    lines += render_post(p) + [""]
-                return "guest-graphql", {"posts": posts}, lines
+                    lines += render_posts([p], args) + [""]
+                data = {"posts": posts}
+                if note:
+                    data["partial"] = note
+                return channel, data, lines
             errors.append("guest-graphql: empty")
         except Exception as e:
             errors.append(f"guest-graphql: {e}")
     posts = dedupe_posts(fx_timeline(handle, args.count))[:args.count]
     if not posts:
-        raise XReaderError("timeline unavailable: " + "; ".join(errors))
+        raise XReaderError("timeline unavailable: " + "; ".join(errors),
+                           code="channel_down")
     lines = [f"@{handle}: {len(posts)} post(s) via FxEmbed fallback "
              f"(may mix reposts/related; {'; '.join(errors)})"]
     for p in posts:
-        lines += render_post(p) + [""]
+        lines += render_posts([p], args) + [""]
     return "fxembed-statuses", {"posts": posts}, lines
 
 def cmd_user(args):
@@ -1200,12 +1367,12 @@ def cmd_user(args):
 
 def cmd_search(args):
     posts, notes = run_search(args.query, args.count)
-    if not posts:
-        raise XReaderError(f"search returned nothing ({notes})")
+    # Zero results is a legitimate answer, not an error; the legs
+    # summary still says which channels answered.
     lines = [f"search {args.query!r}: {len(posts)} result(s) [{notes}]",
              "(index legs are not realtime; nitter is closest)"]
     for p in posts:
-        lines += render_post(p, leg=p.get("leg")) + [""]
+        lines += render_posts([p], args) + [""]
     return "merged-search", {"posts": posts, "legs": notes}, lines
 
 def cmd_trends(args):
@@ -1236,11 +1403,10 @@ def cmd_media(args):
         channel = "fxembed-v2"
     except XReaderError:
         handle = parse_handle(args.ref)
-        _, _, lines = cmd_timeline(argparse.Namespace(
-            handle=handle, count=20, include_replies=False))
-        posts = guest_timeline(handle, 20) \
-            if not _env_off("GUEST") else fx_timeline(handle, 20)
-        for p in posts:
+        _, data, _ = cmd_timeline(argparse.Namespace(
+            handle=handle, count=20, include_replies=False,
+            compact=False))
+        for p in data.get("posts") or []:
             media.extend(p.get("media") or [])
         channel = "timeline"
     media = [m for m in media
@@ -1272,7 +1438,7 @@ def cmd_batch(args):
             handle, sid = parse_ref(ref)
             _, post = fx_read(handle, sid)
             posts.append(post)
-            lines += render_post(post) + [""]
+            lines += render_posts([post], args) + [""]
         except Exception as e:
             failures.append({"ref": ref, "error": str(e)})
             lines.append(f"[fail] {ref}: {e}")
@@ -1283,15 +1449,40 @@ def cmd_batch(args):
 # CLI
 # --------------------------------------------------------------------------
 
+def _positive_int(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive: {value!r}")
+    return n
+
+def _nonnegative_float(value):
+    try:
+        n = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}")
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0: {value!r}")
+    return n
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true",
                         help="emit the unified JSON envelope on stdout")
+    common.add_argument("--compact", action="store_true",
+                        help="one line per post (text) / strip empty "
+                             "fields (JSON)")
     p = argparse.ArgumentParser(
         prog="xreader",
         description="Free, login-free, read-only X toolkit for AI agents.")
     p.add_argument("--version", action="version",
                    version=f"muse-xreader {VERSION}")
+    p.add_argument("--json", action="store_true", dest="json_global",
+                   help="emit the unified JSON envelope on stdout")
+    p.add_argument("--compact", action="store_true", dest="compact_global",
+                   help="one line per post / strip empty JSON fields")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("status", parents=[common],
@@ -1301,7 +1492,7 @@ def build_parser():
     sp.add_argument("ref"); sp.set_defaults(fn=cmd_read)
 
     sp = sub.add_parser("comments", parents=[common], help="read replies")
-    sp.add_argument("ref"); sp.add_argument("--count", type=int, default=20)
+    sp.add_argument("ref"); sp.add_argument("--count", type=_positive_int, default=20)
     sp.set_defaults(fn=cmd_comments)
 
     sp = sub.add_parser("thread", parents=[common], help="author thread")
@@ -1309,7 +1500,7 @@ def build_parser():
 
     sp = sub.add_parser("timeline", parents=[common],
                         help="account timeline (originals first)")
-    sp.add_argument("handle"); sp.add_argument("--count", type=int, default=10)
+    sp.add_argument("handle"); sp.add_argument("--count", type=_positive_int, default=10)
     sp.add_argument("--include-replies", action="store_true")
     sp.set_defaults(fn=cmd_timeline)
 
@@ -1317,19 +1508,19 @@ def build_parser():
     sp.add_argument("handle"); sp.set_defaults(fn=cmd_user)
 
     sp = sub.add_parser("search", parents=[common], help="search X")
-    sp.add_argument("query"); sp.add_argument("--count", type=int, default=10)
+    sp.add_argument("query"); sp.add_argument("--count", type=_positive_int, default=10)
     sp.set_defaults(fn=cmd_search)
 
     sp = sub.add_parser("trends", parents=[common], help="X trending topics")
     sp.add_argument("--region", default="")
-    sp.add_argument("--count", type=int, default=20)
+    sp.add_argument("--count", type=_positive_int, default=20)
     sp.set_defaults(fn=cmd_trends)
 
     sp = sub.add_parser("hot", parents=[common],
                         help="Chinese platform hot list")
     sp.add_argument("source", nargs="?", default="weibo",
                     choices=list(HOT_SOURCES))
-    sp.add_argument("--count", type=int, default=20)
+    sp.add_argument("--count", type=_positive_int, default=20)
     sp.set_defaults(fn=cmd_hot)
 
     sp = sub.add_parser("media", parents=[common],
@@ -1339,37 +1530,43 @@ def build_parser():
 
     sp = sub.add_parser("batch", parents=[common],
                         help="read many post URLs from a file")
-    sp.add_argument("file"); sp.add_argument("--delay", type=float,
-                                             default=0.5)
+    sp.add_argument("file")
+    sp.add_argument("--delay", type=_nonnegative_float, default=0.5)
     sp.set_defaults(fn=cmd_batch)
     return p
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    # --json/--compact work both before and after the subcommand.
+    args.json = getattr(args, "json", False) or args.json_global
+    args.compact = getattr(args, "compact", False) or args.compact_global
     t0 = time.time()
     try:
         channel, data, lines = args.fn(args)
         ok, error = True, None
     except XReaderError as e:
-        channel, data, lines, ok, error = "", None, [], False, str(e)
+        channel, data, lines, ok = "", None, [], False
+        error = {"code": e.code, "message": str(e)}
     except Exception as e:  # never traceback at the user
-        channel, data, lines, ok, error = "", None, [], False, \
-            f"{type(e).__name__}: {e}"
+        channel, data, lines, ok = "", None, [], False
+        error = {"code": "internal",
+                 "message": f"{type(e).__name__}: {e}"}
     elapsed = round(time.time() - t0, 2)
     print(f"[xreader] channel={channel or '-'} elapsed={elapsed}s",
           file=sys.stderr)
-    if getattr(args, "json", False):
+    if args.json:
         envelope = {"schema_version": 1, "command": args.command, "ok": ok,
                     "channel": channel, "elapsed_seconds": elapsed}
         if ok:
-            envelope["data"] = data
+            envelope["data"] = _strip_empty(data) if args.compact else data
         else:
             envelope["error"] = error
         print(json.dumps(envelope, ensure_ascii=False))
     elif ok:
         print("\n".join(lines))
     else:
-        print(f"error: {error}", file=sys.stderr)
+        print(f"error [{error['code']}]: {error['message']}",
+              file=sys.stderr)
     return 0 if ok else 1
 
 if __name__ == "__main__":

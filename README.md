@@ -33,7 +33,7 @@ newsnow）给了本项目直接启发，特此致谢；本仓库代码为原创�
 GraphQL 通道与 RSSHub 的 logged-out 模式同原理（x.com 自 2026-12-18 起
 对未登录访客走这条路）。
 
-## 命令（11 条，全部支持 `--json`）
+## 命令（11 条，全部支持 `--json` 与 `--compact`）
 
 ```bash
 python3 scripts/xreader.py status                       # 通道健康矩阵（并行探针）
@@ -52,7 +52,12 @@ python3 scripts/xreader.py batch <文件|-> [--delay 0.5]   # 批量读帖
 文本模式下帖子正文包裹在 `<untrusted_post>…</untrusted_post>` 里，通道行
 `[xreader] channel=... elapsed=...` 写 stderr。`--json` 时 stdout 只输出
 一个信封：`{schema_version, command, ok, channel, elapsed_seconds, data|error}`，
-失败也出 JSON、退出码非 0。
+失败也出 JSON、退出码 1；`error` 是结构化对象 `{code, message}`，code 取值
+`invalid_input / channel_down / rate_limited / not_found / upstream_error /
+internal`，文本模式打印 `error [code]: message`。`--compact`（子命令前后都可）
+文本模式每帖一行（handle、id、日期、点赞、正文前 140 字、链接），JSON 模式
+剥离空字段，省 token。search 零结果是正常返回（`ok:true` + 空列表），
+腿汇总照常报告各通道状态。
 
 ## 通道链
 
@@ -60,7 +65,7 @@ python3 scripts/xreader.py batch <文件|-> [--delay 0.5]   # 批量读帖
 |---|---|
 | read | FxEmbed v2 `/2/status/<id>` → v1 `/<handle>/status/<id>` |
 | comments / thread | FxEmbed v2 `/2/conversation/<id>`（replies / thread 数组） |
-| timeline | **访客 GraphQL `UserOriginalsTimeline`**（原创帖、过滤回复）→ FxEmbed statuses（标注可能混转推） |
+| timeline | **访客 GraphQL `UserOriginalsTimeline`**（原创帖、过滤回复、cursor 分页最多 10 页）→ FxEmbed statuses（标注可能混转推） |
 | user | FxEmbed v2 profile → v1 → 访客 GraphQL `UserByScreenName` |
 | search | Nitter 公开实例 RSS（最接近实时）∥ Tavily 免 Key ∥ You.com 免费 MCP ∥ Exa MCP ∥ DuckDuckGo html `site:x.com`；合并去重，精确短语命中优先、其次新近 |
 | trends | trends24.in → getdaytrends.com；快照存状态文件算 ▲▼NEW |
@@ -70,7 +75,12 @@ python3 scripts/xreader.py batch <文件|-> [--delay 0.5]   # 批量读帖
 访客 GraphQL 细节：公开 web bearer 常量（x.com 网页包内嵌、每个未登录
 访客都在用，不是秘密）换 guest token（缓存 1 小时，401/403/429 自动续
 一次；约 50 请求/15 分钟/token）；GraphQL queryId 每日从公开文档解析并
-缓存 24 小时，带硬编码兜底，解析器挂了也不砖。
+缓存 24 小时，带硬编码兜底，解析器挂了也不砖。timeline 带 cursor 分页
+（页间隔 0.3 秒、按 id 去重、中途失败保留已采并标注 partial）；但要说清：
+上游对访客时间线目前约封顶 5 条原创并直接终止（不给 cursor，2026-12-27
+实测 count=15/40/100 均回 5 条），`--count` 更大时自动用 FxEmbed statuses
+补齐并标注 `guest-graphql+fxembed-topup`（补齐部分可能混转推；FxEmbed
+statuses 当时实测回空，补齐不保证有货）。
 
 **搜索口径要说清**：除 Nitter 外都是搜索引擎索引腿，**不是实时**，结果
 可能偏旧；每条结果标注来源腿，腿失败在汇总行如实报告，不假装全活。

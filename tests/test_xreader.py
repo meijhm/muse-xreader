@@ -168,3 +168,122 @@ class TestTrendsParse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUrlGuard(unittest.TestCase):
+    def test_port_check(self):
+        x._check_url("https://api.x.com/1.1/guest/activate.json")
+        x._check_url("https://api.x.com:443/x")
+        with self.assertRaises(x.XReaderError):
+            x._check_url("https://api.x.com:1234/x")
+        with self.assertRaises(x.XReaderError):
+            x._check_url("https://api.x.com:bad/x")
+
+    def test_scheme_and_host(self):
+        with self.assertRaises(x.XReaderError):
+            x._check_url("http://api.x.com/x")  # downgrade refused
+        with self.assertRaises(x.XReaderError):
+            x._check_url("https://evil.example/x")
+
+    def test_redirect_final_url_guard(self):
+        # The guard applied to post-redirect effective URLs.
+        x._check_url("https://x.com/i/api/graphql/abc/Op")
+        with self.assertRaises(x.XReaderError):
+            x._check_url("https://169.254.169.254/latest/meta-data")
+
+
+class TestHeaderValidation(unittest.TestCase):
+    def test_crlf_rejected(self):
+        for bad in ({"Authorization": "Bearer x\r\ninjected = 1"},
+                    {"X-Test": "a\nb"}, {"X-Test": "a\x00b"},
+                    {"Bad\rName": "v"}):
+            with self.assertRaises(x.XReaderError):
+                x._validate_headers(bad)
+
+    def test_clean_headers_ok(self):
+        x._validate_headers({"Authorization": "Bearer abc",
+                             "Content-Type": "application/json"})
+
+
+class TestArgTypes(unittest.TestCase):
+    def test_positive_int(self):
+        self.assertEqual(x._positive_int("5"), 5)
+        for bad in ("0", "-3", "abc"):
+            with self.assertRaises(Exception):
+                x._positive_int(bad)
+
+    def test_nonnegative_float(self):
+        self.assertEqual(x._nonnegative_float("0"), 0.0)
+        self.assertEqual(x._nonnegative_float("0.5"), 0.5)
+        with self.assertRaises(Exception):
+            x._nonnegative_float("-1")
+
+
+class TestCursor(unittest.TestCase):
+    def test_extract_bottom_cursor(self):
+        self.assertEqual(x.extract_bottom_cursor(_timeline_fixture()), "abc")
+
+    def test_no_cursor(self):
+        self.assertIsNone(x.extract_bottom_cursor({}))
+        self.assertIsNone(x.extract_bottom_cursor({"data": None}))
+
+
+class TestCompact(unittest.TestCase):
+    def test_compact_line(self):
+        p = {"author": "alice", "id": "123", "created_at": "Sat Dec 26 2026",
+             "likes": 15000, "text": "hello\n  world " + "x" * 200,
+             "url": "https://x.com/alice/status/123"}
+        line = x.render_post_compact(p)
+        self.assertNotIn("\n", line)
+        self.assertTrue(line.startswith("@alice 123"))
+        self.assertIn("likes=15.0K", line)
+        self.assertIn(p["url"], line)
+        self.assertLessEqual(len(line), 260)
+
+    def test_strip_empty(self):
+        data = {"a": 1, "b": None, "c": "", "d": [], "e": {"f": None, "g": 2},
+                "h": [{"i": None, "j": 3}]}
+        self.assertEqual(x._strip_empty(data),
+                         {"a": 1, "e": {"g": 2}, "h": [{"j": 3}]})
+
+
+class TestErrorCodes(unittest.TestCase):
+    def test_code_mapping(self):
+        self.assertEqual(x._http_error_code(429), "rate_limited")
+        self.assertEqual(x._http_error_code(404), "not_found")
+        self.assertEqual(x._http_error_code(403), "channel_down")
+        self.assertEqual(x._http_error_code(500), "upstream_error")
+
+    def test_invalid_input_code(self):
+        try:
+            x.parse_ref("https://evil.example/x")
+            self.fail("should raise")
+        except x.XReaderError as e:
+            self.assertEqual(e.code, "invalid_input")
+
+    def test_envelope_error_shape(self):
+        script = os.path.join(os.path.dirname(__file__), "..",
+                              "scripts", "xreader.py")
+        proc = subprocess.run(
+            [sys.executable, script, "--json", "read",
+             "https://evil.example/x"],
+            capture_output=True, text=True, timeout=30)
+        env = json.loads(proc.stdout)
+        self.assertFalse(env["ok"])
+        self.assertEqual(env["error"]["code"], "invalid_input")
+        self.assertIn("message", env["error"])
+        self.assertEqual(proc.returncode, 1)
+
+
+class TestSearchEmpty(unittest.TestCase):
+    def test_zero_results_ok(self):
+        orig = x.run_search
+        x.run_search = lambda q, c: ([], "nitter=0; ddg=fail(x)")
+        try:
+            import argparse as ap
+            channel, data, lines = x.cmd_search(
+                ap.Namespace(query="zzz", count=5, compact=False))
+        finally:
+            x.run_search = orig
+        self.assertEqual(data["posts"], [])
+        self.assertIn("0 result(s)", lines[0])

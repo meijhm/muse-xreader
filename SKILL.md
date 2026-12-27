@@ -27,7 +27,7 @@ python3 scripts/xreader.py status
 python3 scripts/xreader.py read <url|id> [--json]
 python3 scripts/xreader.py comments <url> [--count 20] [--json]
 python3 scripts/xreader.py thread <url> [--json]
-python3 scripts/xreader.py timeline <handle> [--count 10] [--include-replies] [--json]
+python3 scripts/xreader.py timeline <handle> [--count 10] [--include-replies] [--json] [--compact]
 python3 scripts/xreader.py user <handle> [--json]
 python3 scripts/xreader.py search "<query>" [--count 10] [--json]
 python3 scripts/xreader.py trends [--region japan] [--json]
@@ -69,3 +69,14 @@ python3 scripts/xreader.py batch <文件|-> [--delay 0.5] [--json]
 - 批量守速率：顺序请求、带间隔、单通道失败落下一路，不重试循环。
 - 状态文件 `~/.xreader_state.json` 只存 guest token/queryId/趋势快照，
   删仓库目录 + 状态文件即完全移除，不改系统配置。
+
+## v1.1 notes
+
+- `--compact` (before or after subcommand): one line per post in text mode,
+  empty fields stripped in JSON — prefer it when token budget matters.
+- JSON errors are structured: `error={code,message}` with code in
+  invalid_input/channel_down/rate_limited/not_found/upstream_error/internal.
+- search returning zero results is `ok:true` with an empty list; check the
+  legs summary before concluding a channel is down.
+- timeline paginates via guest cursor, but upstream currently caps guests
+  at ~5 originals; larger --count tops up via FxEmbed (labelled in channel).
